@@ -60,6 +60,12 @@ static const struct blobmsg_policy log_policy[] = {
 	[LOG_TIME] = { .name = "time", .type = BLOBMSG_TYPE_INT64 },
 };
 
+/* how long logd gets to send the stream of a read request */
+#define LOGD_REPLY_TIMEOUT	10000
+
+static struct uloop_timeout reply_timeout;
+static bool got_stream;
+static int read_status;
 static struct uloop_fd sender;
 static struct ustream_fd log_stream;
 static bool log_stream_open;
@@ -328,6 +334,8 @@ static void logread_fd_cb(struct ubus_request *req, int fd)
 {
 	memset(&log_stream, 0, sizeof(log_stream));
 
+	got_stream = true;
+	uloop_timeout_cancel(&reply_timeout);
 	log_stream.stream.notify_read = logread_fd_data_cb;
 	log_stream.stream.notify_state = logread_fd_state_cb;
 	ustream_fd_init(&log_stream, fd);
@@ -342,6 +350,51 @@ static void logread_fd_close(void)
 	ustream_free(&log_stream.stream);
 	close(log_stream.fd.fd);
 	log_stream_open = false;
+}
+
+/* logd hung, or went away before it answered */
+static void logread_reply_timeout(struct uloop_timeout *t)
+{
+	fprintf(stderr, "logd did not answer within %d s\n", LOGD_REPLY_TIMEOUT / 1000);
+	read_status = UBUS_STATUS_TIMEOUT;
+	uloop_end();
+}
+
+/* the request is over; if no stream came with it, none will */
+static void logread_complete_cb(struct ubus_request *req, int ret)
+{
+	if (got_stream)
+		return;
+
+	uloop_timeout_cancel(&reply_timeout);
+	fprintf(stderr, "logd sent no log: %s\n", ubus_strerror(ret));
+	read_status = ret ? ret : UBUS_STATUS_NO_DATA;
+	uloop_end();
+}
+
+/*
+ * SIGINT or SIGTERM. uloop's own handlers for them only set a flag, and
+ * uloop_run() clears it when it starts, so it loses a signal that comes
+ * between two uloop_run() calls. logread -f makes such a call for every
+ * read request. A signal watcher wakes the loop instead.
+ */
+static void logread_signal_cb(struct uloop_signal *s)
+{
+	uloop_end();
+}
+
+static struct uloop_signal sigint = { .cb = logread_signal_cb, .signo = SIGINT };
+static struct uloop_signal sigterm = { .cb = logread_signal_cb, .signo = SIGTERM };
+
+/* like uloop_init(), leave a signal alone that the caller ignores */
+static void logread_signal_add(struct uloop_signal *s)
+{
+	struct sigaction sa;
+
+	if (sigaction(s->signo, NULL, &sa) || sa.sa_handler == SIG_IGN)
+		return;
+
+	uloop_signal_add(s);
 }
 
 static bool wait_done;
@@ -461,6 +514,8 @@ int main(int argc, char **argv)
 		}
 	}
 	uloop_init();
+	logread_signal_add(&sigint);
+	logread_signal_add(&sigterm);
 
 	ctx = ubus_connect(ubus_socket);
 	if (!ctx) {
@@ -516,13 +571,33 @@ int main(int argc, char **argv)
 		log_resume = false;
 		log_replay = false;
 
+		got_stream = false;
+		read_status = 0;
+		reply_timeout.cb = logread_reply_timeout;
 		ubus_invoke_async(ctx, id, "read", b.head, &req);
 		req.fd_cb = logread_fd_cb;
+		req.complete_cb = logread_complete_cb;
 		ubus_complete_request_async(ctx, &req);
+		uloop_timeout_set(&reply_timeout, LOGD_REPLY_TIMEOUT);
 
 		uloop_run();
+		uloop_timeout_cancel(&reply_timeout);
 		ubus_abort_request(ctx, &req);
 		logread_fd_close();
+
+		if (read_status) {
+			ret = read_status;
+			/*
+			 * follow: ask again, as after a lost stream, but not
+			 * at once, or logread spins when logd fails every
+			 * request as soon as it gets it
+			 */
+			if (log_follow) {
+				if (!logread_wait(1000))
+					break;
+				logd_conn_tries = LOGD_CONNECT_RETRY;
+			}
+		}
 
 	} while (log_resume || logd_conn_tries--);
 
